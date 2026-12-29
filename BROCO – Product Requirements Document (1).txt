@@ -1,0 +1,176 @@
+BROCO – Product Requirements Document (PRD)
+
+Developed by BR FISHING TECH · Version 1.0 · 29 December 2026
+
+0. Instructions to the AI builder
+
+1. Build a native Android app (Kotlin, Jetpack Compose) named BROCO.
+2. The attached adm_to_gpx.html is the reference parser. Port its container, section, decoder and GPX functions to Kotlin without changing the binary logic.
+3. Do not mock, simulate or hard-code data. Never invent coordinates, times, depths or symbols.
+4. Build in the milestone order in section 10. Do not start a milestone until the previous one passes its tests.
+5. If something is unknown or unsupported, show an error. Do not guess.
+
+1. Purpose
+
+Fishermen export USERDATA.ADM from a Garmin marine GPS (GPSMAP 585 / 585 Plus type) to an SD card. Other apps and equipment do not read it. BROCO reads ADM or GPX, shows the data on a map, and exports it in usable formats. All processing is on the phone. The source file is never modified.
+
+2. Verified baseline and limits
+
+The reference parser was tested on one ADM file. The source device model and firmware of that file are not confirmed, so compatibility with 585 / 585 Plus must be tested on real devices.
+
+Expected results for that test file (SHA-256 starts aa06642b0d134793):
+
+- 5,059 waypoints
+- 46 routes with 130 route points
+- 2 tracks: BORDER (24 points), ACTIVE LOG (49,999 points)
+- Track time range: 2026-03-19T01:48:24Z to 2026-04-13T12:28:08Z
+- Waypoint times run from 2003-02-11 to 2026-04-13 (4,814 have a time); early dates may come from a wrong device clock
+
+3. ADM format specification
+
+All integers are little-endian.
+
+Container: Garmin IMG. DSKIMG at offset 16, GARMIN at 65, byte 0 (XOR key) must be 0. Block size = 2^(byte[0x61] + byte[0x62]). 512-byte FAT entries start at 0x400: flag 1, name (8), extension (3), size at +12, part number at +0x11, up to 240 block numbers (u16) from +0x20, 0xFFFF = unused. The last block of the file may be partial.
+
+Subfiles: USERDATA.WPT, .RTE, .TRK. Length of the data area is a u32 at offset 2. From offset 21 there is a list of (offset u32, count u32) pairs; all but the last describe field tables of (field ID u16, size u16); the last gives record data start and record count. Offsets are relative to the subfile start.
+
+Trailer (last 10 bytes): u16 = 1, u32 = 10, u32 = sum of all preceding bytes (32-bit). Reject the section on mismatch.
+
+Layout:
+
+- WPT: fixed records.
+- RTE: route header (200 name, 201 point count, 202 data offset), then its points.
+- TRK: track header (300 name, 301 point count, 304 data offset), then its points.
+
+Fields:
+
+- WPT and route points: 1 latitude, 2 longitude, 20 name, 21 comment, 26 time.
+- Track points: 500 latitude, 501 longitude, 502 time.
+- Coordinates: signed 32-bit, degrees = value × 180 / 2^31. 0x7FFFFFFF = invalid.
+- Time: u32 seconds since 1989-12-31 00:00 UTC. 0xFFFFFFFF, 0 and 0x1A1329F0 (treated as a placeholder) mean no time.
+- All other fields are unknown. Keep their raw bytes and write them to GPX extensions. Do not label them as depth, temperature or symbol.
+
+There is no PRX decoding, and ADM writing is out of scope until the output is proven on a real device.
+
+4. Screens
+
+4.1 Main screen
+
+- App name BROCO, “Developed by BR FISHING TECH”.
+- Select file button for .ADM or .gpx (Android system file picker), then Convert.
+- Summary card: number of waypoints, routes, tracks and points; points per track; earliest and latest date; invalid or undecoded items; errors.
+- Map View icon, Export button, Settings icon.
+- The loaded file stays loaded when the user returns from the map.
+- GPX import reads wpt, rte and trk (all segments) and rejects malformed XML.
+
+4.2 Map View
+
+- Base map: OpenStreetMap-based tiles with the OpenSeaMap seamark overlay, with visible attribution. OpenSeaMap alone is not a base map. Use MapLibre Native Android.
+- On open, fit all visible data on screen.
+- Cluster waypoints and simplify track lines for drawing only; never change stored data.
+- Zoom by pinch and +/- buttons.
+- Offline: data, coordinates, search and measuring must work without internet. Previously viewed tiles are cached. Do not bulk-download OpenStreetMap tiles.
+- Notice: “Not for navigation.”
+
+Gear icon (top right):
+
+- Show: radio buttons All / Waypoints only / Routes only / Tracks only.
+- Coordinate format: DMM / DMS / DD.
+- Distance unit: nautical miles / kilometres.
+- Trash bin.
+
+Search bar (top):
+
+- By waypoint, route or track name, with suggestions.
+- By coordinates, with a separate input form for DMS, DMM or DD and N/S, E/W selectors. Validate latitude ≤ 90, longitude ≤ 180, minutes and seconds < 60.
+- The map moves to the result.
+
+Tap an item: bottom sheet with name, date and time (phone time zone), coordinates in the chosen format (waypoint), length (route or track), and a Delete icon.
+
+Measure tool:
+
+- Tap to add two or more points; long-press and drag to move a point.
+- Segment distance, total distance and heading update live while dragging. Heading is the initial true bearing (000–359°, marked °T) from each point to the next on WGS84.
+- Calculate geodesic distance on WGS84 (GeographicLib). 1 NM = 1,852 m.
+- Undo and Clear buttons.
+
+4.3 Trash bin
+
+- Delete is a soft delete; the source file is unchanged.
+- List deleted items with type, name and deletion date; Restore one or all; permanent delete asks for confirmation.
+- Deleted items are excluded from map and export.
+- Keep deletions after app restart, keyed by the file’s SHA-256.
+
+5. Export flow
+
+1. Data: Waypoints (.WPT) / Tracks (.TRK) / Routes (.RTE) / All. These are selections of data; BROCO does not write Garmin .WPT, .TRK or .RTE files.
+2. Coordinate format: Default (the Settings choice; initially DMM) / DMM / DMS / DD.
+3. File type:
+   - Waypoints only: GPX, CSV, KML, TXT, PDF.
+   - Tracks, Routes or All: GPX, CSV, KML.
+4. File name (optional). Default: BROCO_<type>_<yyyyMMdd_HHmm>.
+5. Convert, progress ring, then choose folder and save (Storage Access Framework). Never overwrite without confirmation; never overwrite the source.
+6. Result summary: items written and items skipped, with reasons.
+
+Rules:
+
+- GPX 1.1 and KML always use decimal degrees, as the standards require. The chosen format applies to CSV, TXT and PDF.
+- UTF-8, XML escaped, parsed again after writing to confirm validity.
+- CSV columns: type, group name, sequence, name, latitude, longitude, UTC time, comment. Quote fields properly and protect against spreadsheet formula injection.
+- Stream large files; do not freeze the UI.
+
+6. Coordinate formats
+
+| Format | Latitude | Longitude |
+| DMM | 19°,08.603 N. | 85°,03.041 E |
+| DMS | 19°,08',36.2" N | 85°,03',02.5" E |
+| DD | 19.14338° N | 85.05068° E |
+
+Round before splitting into parts, so that 60.000 minutes or 60.0 seconds carries to the next unit.
+
+7. Waypoint PDF
+
+- A4 portrait. File name at the top of every page.
+- Two columns with a vertical divider line. Fill the left column top to bottom, then the right.
+- Each entry has SL.No and NAME, then latitude, then longitude, as below. Never split an entry across columns or pages.
+
+1.   0002
+     19°,08.603 N.
+     85°,03.041 E
+
+- Footer centre: ----- BR FISHING TECH - 9040721920 -----
+- Footer right: page number (Page X of Y).
+- Embed a font that covers Indian scripts and the degree symbol.
+
+Five templates, chosen in Settings with a preview. All keep the layout above:
+
+1. Classic: black and white, thin divider.
+2. Ocean: navy header band, light blue alternate rows.
+3. Boxed: each entry in a bordered card.
+4. High contrast: large bold text for reading on a boat.
+5. Compact: smaller spacing, more entries per page.
+
+8. Settings and history
+
+- Coordinate format, distance unit, PDF template, Trash bin, History.
+- History lists each export: file name, type, format, date, item count. Save again to any folder, using a private copy kept by the app. Allow deleting history entries.
+
+9. Design and quality
+
+- Marine theme, light and dark, large touch targets, readable in sunlight.
+- Parse and export off the main thread; a 50,000-point track must stay responsive.
+- Corrupt, truncated or unsupported files give a clear message, not a crash. A failed section is reported and any export is marked partial.
+- No account, no upload, no analytics. Only the internet permission for map tiles and file access through the system picker.
+
+10. Milestones and acceptance tests
+
+| # | Milestone | Passes when |
+| 1 | Kotlin parser | Counts and dates match section 2; a one-byte change gives a checksum error |
+| 2 | GPX export and import | Output matches the reference HTML in coordinates, names and times; re-import gives the same counts |
+| 3 | Main screen | Summary is correct; state survives back and rotation |
+| 4 | Map, search, filters | All data fits on open; search moves to the item; works in airplane mode without tiles |
+| 5 | Measure, delete, trash | Distances match GeographicLib; restore works after restart |
+| 6 | CSV, KML, TXT, PDF, history | Files open in other apps; PDF matches section 7 |
+| 7 | Device test | 5 waypoints, 1 route and 1 track point match the Garmin screen on 585 and 585 Plus |
+
+After each milestone, report what was tested, what passed and what failed.

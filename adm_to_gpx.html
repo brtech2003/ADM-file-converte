@@ -1,0 +1,102 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ADM Reader</title>
+<style>:root{color-scheme:light dark;--bg:#eef4f7;--card:#fff;--ink:#0b2233;--ac:#066a8c}@media(prefers-color-scheme:dark){:root{--bg:#06141f;--card:#0d2233;--ink:#e3f1f8;--ac:#38b6d8}}
+body{margin:0;padding:16px;font:16px system-ui,sans-serif;background:var(--bg);color:var(--ink)}main{max-width:720px;margin:auto}section{background:var(--card);border-radius:12px;padding:14px;margin:12px 0}h1{color:var(--ac)}button{background:var(--ac);color:var(--card);border:0;border-radius:8px;padding:12px 18px;font:inherit}canvas{width:100%}pre{white-space:pre-wrap}label{margin-right:14px}</style>
+<main><h1>⚓ ADM → GPX</h1><section><input type="file" id="f" accept=".adm,.ADM"><p>Your file stays on this device and is never modified.</p></section>
+<section><pre id="s">No file loaded.</pre></section><section><canvas id="c" width="700" height="500"></canvas><small>Position plot only. Not a chart; do not navigate by it.</small></section>
+<section><label><input type="checkbox" id="WPT" checked> Waypoints</label><label><input type="checkbox" id="RTE" checked> Routes</label><label><input type="checkbox" id="TRK" checked> Tracks</label><p><button id="b" disabled>Save GPX</button></p></section></main>
+<script>// ---- container ----
+function container(b){
+  const v=new DataView(b.buffer,b.byteOffset,b.byteLength), str=(o,n)=>String.fromCharCode(...b.subarray(o,o+n));
+  if(b.length<1024||str(16,6)!=='DSKIMG'||str(65,6)!=='GARMIN') throw Error('Not a Garmin IMG/ADM container');
+  if(b[0]!==0) throw Error('XOR-obfuscated container: not supported');
+  const bs=2**(b[0x61]+b[0x62]), files={}, used=new Set();
+  for(let o=0x400;o+512<=b.length&&b[o]===1;o+=512){
+    const name=str(o+1,8).trim(), ext=str(o+9,3).trim(); if(!name) continue;
+    const f=files[name+'.'+ext]??={size:0,parts:[]}, part=b[o+0x11];
+    if(part===0) f.size=v.getUint32(o+12,true);
+    const blocks=[];
+    for(let i=0;i<240;i++){const n=v.getUint16(o+32+2*i,true); if(n===0xffff) continue;
+      if(n*bs>=b.length||used.has(n)) throw Error('Bad or duplicate block pointer '+n);
+      used.add(n); blocks.push(n);}
+    f.parts[part]=blocks;
+  }
+  for(const [k,f] of Object.entries(files)){
+    const bl=f.parts.flat(); const avail=bl.reduce((s,n)=>s+Math.min(bs,b.length-n*bs),0); if(avail<f.size) throw Error(k+': truncated');
+    const d=new Uint8Array(bl.length*bs); bl.forEach((n,i)=>d.set(b.subarray(n*bs,(n+1)*bs),i*bs));
+    f.data=d.subarray(0,f.size);
+  }
+  return files;
+}
+// ---- self-describing section (shared by WPT/RTE/TRK) ----
+function section(d,name){
+  const v=new DataView(d.buffer,d.byteOffset,d.byteLength), u16=o=>v.getUint16(o,true), u32=o=>v.getUint32(o,true);
+  const end=d.length-10, L=u32(2);
+  if(L!==end||u16(end)!==1||u32(end+2)!==10) throw Error(name+': unexpected length/trailer');
+  let sum=0; for(let i=0;i<end;i++) sum=(sum+d[i])>>>0;
+  if(sum!==u32(end+6)) throw Error(name+': checksum mismatch');
+  const first=u32(21), dir=[];
+  for(let o=21;o<first;o+=8) dir.push([u32(o),u32(o+4)]);
+  const data=dir.pop();
+  const tables=dir.map(([o,n])=>Array.from({length:n},(_,i)=>({id:u16(o+4*i),len:u16(o+4*i+2)})));
+  let pos=data[0];
+  const rec=t=>{const r={}; for(const f of tables[t]){ if(pos+f.len>end) throw Error(name+': record overruns section at '+pos); r[f.id]=d.subarray(pos,pos+=f.len);} return r;};
+  return {tables,count:data[1],rec,expect:o=>{if(o!==pos) throw Error(name+': pointer '+o+' does not match data position '+pos);},done:()=>{if(pos!==end) throw Error(name+': '+(end-pos)+' undecoded bytes');},checksum:sum};
+}
+// ---- field decoders ----
+const hex=a=>Array.from(a,x=>x.toString(16).padStart(2,'0')).join('');
+const num=a=>a.reduceRight((s,x)=>s*256+x,0);
+const text=a=>{const z=a.indexOf(0); return String.fromCharCode(...(z<0?a:a.subarray(0,z)));};
+const deg=a=>(num(a)|0)*180/2**31;
+function point(r,lat,lon,known,tf){
+  const p={lat:deg(r[lat]),lon:deg(r[lon]),raw:{}};
+  p.valid=num(r[lat])!==0x7fffffff&&num(r[lon])!==0x7fffffff&&Math.abs(p.lat)<=90&&Math.abs(p.lon)<=180;
+  const t=r[tf]&&num(r[tf]); if(t&&t!==0xffffffff&&t!==0x1a1329f0){p.time=new Date((t+631065600)*1000).toISOString().replace('.000',''); known=[...known,tf];}
+  for(const id in r) if(!known.includes(+id)) p.raw[id]=hex(r[id]);
+  return p;
+}
+const namedPoint=r=>Object.assign(point(r,1,2,[1,2,20,21],26),{name:text(r[20]),cmt:text(r[21])});
+// ---- WPT / RTE / TRK ----
+const decoders={
+  WPT(s){return Array.from({length:s.count},()=>namedPoint(s.rec(0)));},
+  RTE(s){return Array.from({length:s.count},()=>{const h=s.rec(0), n=num(h[201]); s.expect(num(h[202]));
+    return {name:text(h[200]),raw:{},points:Array.from({length:n},()=>namedPoint(s.rec(1)))};});},
+  TRK(s){return Array.from({length:s.count},()=>{const h=s.rec(0), n=num(h[301]); s.expect(num(h[304]));
+    return {name:text(h[300]),raw:{302:hex(h[302]),303:hex(h[303])},points:Array.from({length:n},()=>point(s.rec(1),500,501,[500,501],502))};});}
+};
+function parseADM(bytes){
+  const files=container(bytes), out={WPT:[],RTE:[],TRK:[],unsupported:[],checks:[],errors:[]};
+  for(const [k,f] of Object.entries(files)){
+    const ext=k.split('.')[1];
+    if(!decoders[ext]){out.unsupported.push(k+' ('+f.size+' bytes)'); continue;}
+    try{const s=section(f.data,k), items=decoders[ext](s); s.done(); out[ext].push(...items);
+      out.checks.push(k+': checksum OK, all bytes accounted for');}
+    catch(e){out.errors.push(e.message);}
+  }
+  return out;
+}
+// ---- GPX 1.1 ----
+const esc=s=>s.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g,'?').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'})[c]);
+function toGPX(a,want={WPT:1,RTE:1,TRK:1}){
+  let skipped=0;
+  const raw=r=>Object.keys(r).length?'<extensions>'+Object.entries(r).map(([i,h])=>`<adm:f id="${i}">${h}</adm:f>`).join('')+'</extensions>':'';
+  const pt=(tag,p)=>{if(!p.valid){skipped++; return '';}
+    return `<${tag} lat="${p.lat.toFixed(8)}" lon="${p.lon.toFixed(8)}">${p.time?`<time>${p.time}</time>`:''}${p.name?`<name>${esc(p.name)}</name>`:''}${p.cmt?`<cmt>${esc(p.cmt)}</cmt>`:''}${raw(p.raw)}</${tag}>\n`;};
+  let x='<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="adm-reader" xmlns="http://www.topografix.com/GPX/1/1" xmlns:adm="urn:adm-reader:raw">\n';
+  if(want.WPT) x+=a.WPT.map(p=>pt('wpt',p)).join('');
+  if(want.RTE) x+=a.RTE.map(r=>`<rte><name>${esc(r.name)}</name>${raw(r.raw)}\n${r.points.map(p=>pt('rtept',p)).join('')}</rte>\n`).join('');
+  if(want.TRK) x+=a.TRK.map(t=>`<trk><name>${esc(t.name)}</name>${raw(t.raw)}<trkseg>\n${t.points.map(p=>pt('trkpt',p)).join('')}</trkseg></trk>\n`).join('');
+  return {xml:x+'</gpx>\n',skipped};
+}
+
+let data,name;const $=i=>document.getElementById(i);
+$('f').onchange=async e=>{const file=e.target.files[0];if(!file)return;$('b').disabled=true;data=null;const g=$('c').getContext('2d');g.clearRect(0,0,700,500);
+try{const a=parseADM(new Uint8Array(await file.arrayBuffer()));data=a;name=file.name.replace(/\.adm$/i,'')+'_converted.gpx';
+const rp=a.RTE.flatMap(r=>r.points),tp=a.TRK.flatMap(t=>t.points),all=[...a.WPT,...rp,...tp],ok=all.filter(p=>p.valid);
+$('s').textContent=[`Waypoints: ${a.WPT.length}`,`Routes: ${a.RTE.length} (${rp.length} points)`,`Tracks: ${a.TRK.length} (${tp.length} points)`,...a.TRK.map(t=>`  ${t.name}: ${t.points.length}`),`Invalid positions (not exported): ${all.length-ok.length}`,...a.checks,...a.errors.map(x=>'ERROR: '+x),...a.unsupported.map(x=>'NOT DECODED: '+x)].join('\n');
+if(ok.length){let x0=180,x1=-180,y0=90,y1=-90;for(const p of ok){x0=Math.min(x0,p.lon);x1=Math.max(x1,p.lon);y0=Math.min(y0,p.lat);y1=Math.max(y1,p.lat)}
+const k=Math.cos((y0+y1)/2*Math.PI/180),z=Math.min(680/((x1-x0)*k||1),480/(y1-y0||1));
+for(const [l,c] of [[tp,'#888'],[a.WPT,'#e0782f'],[rp,'#2a9df4']]){g.fillStyle=c;for(const p of l)if(p.valid)g.fillRect(10+(p.lon-x0)*k*z,490-(p.lat-y0)*z,2,2)}}
+$('b').disabled=!all.length}catch(x){$('s').textContent='ERROR: '+x.message}};
+$('b').onclick=()=>{if(data.errors.length&&!$('s').textContent.includes('PARTIAL'))$('s').textContent+='\nPARTIAL export: failed sections are missing.';
+const u=URL.createObjectURL(new Blob([toGPX(data,{WPT:$('WPT').checked,RTE:$('RTE').checked,TRK:$('TRK').checked}).xml],{type:'application/gpx+xml'})),a=document.createElement('a');a.href=u;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(u),5000)};
+</script></html>
